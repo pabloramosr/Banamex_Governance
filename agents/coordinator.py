@@ -73,7 +73,8 @@ def clean_degenerative_repetitions(text: str) -> str:
 
 
 def format_conversation_history(messages: Sequence[BaseMessage]) -> str:
-    """Formatea el historial de mensajes para que el LLM tenga contexto de turnos anteriores."""
+    """Formatea el historial de mensajes para que el LLM tenga contexto de turnos anteriores.
+    Filtra por autor todos los mensajes internos de spokes para nunca duplicar evidencias en `{history}`."""
     if not messages:
         return "No hay conversación previa."
     history = []
@@ -82,9 +83,9 @@ def format_conversation_history(messages: Sequence[BaseMessage]) -> str:
             history.append(f"Usuario: {msg.content}")
         elif isinstance(msg, AIMessage):
             speaker = getattr(msg, "name", None) or "Coordinador"
-            content = str(msg.content)
-            if content.startswith("### [EVIDENCIA"):
+            if speaker in ("sql_agent", "rag_agent", "doc_agent", "chart_tool"):
                 continue
+            content = str(msg.content)
             history.append(f"{speaker}: {content.strip()}")
     return "\n".join(history) if history else "No hay conversación previa."
 
@@ -205,8 +206,16 @@ SPOKES ESPECIALIZADOS DISPONIBLES:
        Paso 2: Una vez que `doc_evidence` ya existe, si la consulta requiere contrastar contra los requisitos oficiales de Banamex (ej. Crédito Personal, Cuenta Perfiles), **DEBES delegar a `'rag_agent'`** para recuperar el checklist normativo oficial.
        Paso 3: Con ambos resultados (`doc_evidence` y `rag_evidence`), el Coordinador realiza la síntesis final de cotejo (Checklist Matching).
 
-5. 'FINISH' (Respuesta directa con memoria, RBAC o fuera de dominio):
-   - Usar cuando la pregunta se puede responder con lo que YA se dijo en el historial previo, para saludos/despedidas, para rechazos RBAC o para consultas fuera de dominio bancario.
+5. 'FINISH' (Respuesta directa con memoria, RBAC, fuera de dominio o evidencia ya completa):
+   - Usar cuando la pregunta se puede responder con lo que YA se dijo en el historial previo, para saludos/despedidas, para rechazos RBAC o para consultas fuera de dominio bancario (`can_answer_directly: true`).
+   - TAMBIÉN usar cuando `EVIDENCIA YA RECOPILADA EN ESTE TURNO` YA contiene la información de TODOS los spokes necesarios para contestar la pregunta completa (`can_answer_directly: false`, `next_agent: "FINISH"`, para pasar a síntesis final).
+
+REGLAS GENERALES DE MULTI-HOP DINÁMICO (CRÍTICO):
+- Antes de elegir `"FINISH"`, audita si `EVIDENCIA YA RECOPILADA EN ESTE TURNO` cubre TODOS los elementos de la pregunta del usuario.
+- Si la pregunta combina datos cuantitativos de clientes/cuentas/transacciones (PostgreSQL -> `'sql_agent'`) con políticas, comisiones, umbrales de exención, CAT o requisitos oficiales de productos (Pinecone -> `'rag_agent'`), **NUNCA** cierres en `"FINISH"` con solo una de las dos evidencias ni uses reglas de memoria: DEBES delegar al spoke faltante (`sql_agent` <-> `rag_agent`).
+- **PROHIBIDO** volver a delegar a un spoke cuya evidencia exitosa ya aparece en `EVIDENCIA YA RECOPILADA EN ESTE TURNO` (por ejemplo, si ya existe `SQL_EVIDENCE` sin error, no vuelvas a llamar a `'sql_agent'`; si ya existe `RAG_EVIDENCE` sin error, no vuelvas a llamar a `'rag_agent'`).
+- Cuando ya cuentes con toda la evidencia requerida (ej. `SQL_EVIDENCE` + `RAG_EVIDENCE`, o únicamente `RAG_EVIDENCE` en una consulta puramente normativa), responde `"can_answer_directly": false`, `"direct_answer": null` y `"next_agent": "FINISH"` para proceder al cierre.
+- **REGLA DE AHORRO DE TOKENS EN CIERRE:** Si `EVIDENCIA YA RECOPILADA EN ESTE TURNO` **NO está vacía** y decides `"FINISH"`, devuelve **OBLIGATORIAMENTE** `"can_answer_directly": false` y `"direct_answer": null` (el cierre del sistema se encargará de emitir la respuesta final; nunca redactes la respuesta dentro de `direct_answer`).
 
 INSTRUCCIONES DE ENRIQUECIMIENTO:
 - Si decides delegar a `'sql_agent'`, `'rag_agent'` o `'doc_agent'`, genera en `'spoke_instruction'` una instrucción técnica COMPLETA y SIN AMBIGÜEDADES, resolviendo pronombres y referencias anteriores.
@@ -218,10 +227,10 @@ FORMATO DE RESPUESTA OBLIGATORIO:
 Responde ÚNICAMENTE un objeto JSON válido con la siguiente estructura (sin texto antes ni después):
 {{
   "can_answer_directly": true | false,
-  "direct_answer": "Respuesta completa si can_answer_directly es true; de lo contrario null",
+  "direct_answer": "Respuesta completa SOLO si can_answer_directly es true y no hay evidencia recopilada; de lo contrario null",
   "next_agent": "sql_agent" | "rag_agent" | "chart_tool" | "doc_agent" | "FINISH",
   "plan": "Explicación breve de 1 línea de tu decisión",
-  "spoke_instruction": "Instrucción técnica para el spoke correspondiente (o null si direct_answer)"
+  "spoke_instruction": "Instrucción técnica para el spoke correspondiente (o null si FINISH)"
 }}
 """
 
@@ -242,16 +251,24 @@ EVIDENCIA RECIÉN RECOPILADA:
 {evidence}
 
 REGLAS DE GOBERNANZA, ESTRUCTURA Y COMUNICACIÓN BANCARIA:
-1. Precisión matemática, citas documentales y gráficas:
+1. Precisión matemática, escala monetaria, citas documentales y gráficas:
    - Si la evidencia proviene de SQL, cita las cifras y tablas exactas (ej. dim.dim_cliente, cfg.fact_sdos_captacoloca_m).
+   - **REGLA ESTRICTA DE ESCALA MONETARIA (ANTI-ERROR DE MAGNITUD):**
+     * Reporta SIEMPRE todos los montos monetarios en **pesos completos exactos** con separador de miles y dos decimales (ej. `$375,092.20 MXN`, `$246.79 MXN`, `$1,250,400.50 MXN`).
+     * **PROHIBIDO** abreviar, reescalar o convertir cifras a `MDP`, `MM`, `millones de pesos`, `miles` o `K` (por ejemplo, jamás conviertas `375,092.20` a `$375.09 MDP` ni a `$375.09 mil`).
+     * Copia el número y su orden de magnitud **literalmente** tal como aparece en la tabla de `sql_evidence`.
    - Si se generó una gráfica (`CHART_EVIDENCE`), confirma explícitamente el título de la gráfica generada, el tipo de visualización y la ruta del archivo PNG guardado, interpretando las tendencias o hallazgos clave visibles en los datos.
    - Si la evidencia indica ACCESO DENEGADO por RBAC/Secreto Bancario, informa con claridad y cortesía al cliente que no cuenta con permisos para consultar esa información y recuerda que su acceso se limita a su propio num_cte.
    - Si la evidencia proviene de RAG (Pinecone), cita explícitamente el documento oficial (ej. anexo_costco.pdf, contrato_cuenta_switch.pdf), las páginas de referencia y los montos exactos en pesos o porcentajes de comisiones/CAT.
+   - Si la evidencia contiene tanto `sql_evidence` (cifras reales del cliente/cartera en PostgreSQL) como `rag_evidence` (políticas, umbrales de exención, comisiones o requisitos oficiales de Pinecone):
+     * Realiza un CRUCE NUMÉRICO Y NORMATIVO EXACTO entre ambos resultados (comparación directa, cálculo de diferencia en pesos o porcentajes, cumplimiento/incumplimiento de umbral y monto exacto a pagar o exentar).
+     * Cita explícitamente tanto la tabla SQL como el documento oficial de Pinecone.
+     * PROHIBIDO inventar o usar de memoria umbrales, comisiones o reglas que no figuren en `rag_evidence`.
    - Si la evidencia contiene tanto `doc_evidence` (inventario de documentos del cliente) como `rag_evidence` (requisitos oficiales del banco):
-     * Realiza un COTEJO FORMAL Y RIGUROSO (Checklist Matching).
+     * Realiza un COTEJO FORMAL Y RIGUROSO (Checklist Matching) citando el nombre exacto de cada archivo presentado.
      * Desglosa en una tabla comparativa clara:
-       | Requisito Oficial Banamex | Documento Presentado | Estado (Cumple / Falta / Vencido) | Observaciones |
-     * Dictamina con total claridad en la conclusión si el trámite o crédito procede, o especifica con viñetas los documentos exactos que faltan para completar la solicitud.
+       | Requisito Oficial Banamex | Documento Presentado | Estado (Cumple / Falta / Vencido / Ilegible) | Observaciones |
+     * **REGLA INQUEBRANTABLE DE DICTAMEN DOCUMENTAL:** Si cualquier documento obligatorio aparece en `doc_evidence` como **VENCIDO** (ej. comprobante de domicilio con > 90 días o INE expirada), **ILEGIBLE**, **FALTA**, o presenta **discrepancia de titularidad**, el dictamen final DEBE ser obligatoriamente **RECHAZADO / NO PROCEDE**, especificando con claridad el archivo exacto que debe actualizarse o sustituirse. Jamás apruebes una solicitud con un documento vencido.
 2. Trazabilidad de origen: Menciona claramente de qué fuente oficial provino el dato.
 3. Estructura concisa y limpia (MÁXIMO 3 SECCIONES):
    - Sección 1: Fuente y certificación del dato.
@@ -330,9 +347,16 @@ def route_or_respond(
         }
 
     except Exception:
-        # Fallback de seguridad heurístico
+        # Fallback de seguridad heurístico respetando evidencias ya recopiladas
         q_lower = question.lower()
-        if any(w in q_lower for w in ["cuantos", "cuántos", "saldo", "cliente", "transaccion", "cuenta", "premium", "grafic", "gráfic"]):
+        existing_ev = evidences or {}
+        has_sql = "sql_evidence" in existing_ev
+        has_rag = "rag_evidence" in existing_ev
+
+        wants_sql = any(w in q_lower for w in ["cuantos", "cuántos", "saldo", "cliente", "transaccion", "cuenta", "premium", "grafic", "gráfic", "facturacion", "facturación", "compras"])
+        wants_rag = any(w in q_lower for w in ["comision", "comisión", "contrato", "cat", "anualidad", "terminos", "términos", "requisito", "costco", "joy", "platinum", "oro", "exentar", "inactividad"])
+
+        if wants_sql and not has_sql:
             return {
                 "can_answer_directly": False,
                 "direct_answer": None,
@@ -340,13 +364,21 @@ def route_or_respond(
                 "plan": "Ruteo a análisis relacional por presencia de términos cuantitativos.",
                 "spoke_instruction": question
             }
-        if any(w in q_lower for w in ["comision", "comisión", "contrato", "cat", "anualidad", "terminos", "términos", "requisito", "costco"]):
+        if wants_rag and not has_rag:
             return {
                 "can_answer_directly": False,
                 "direct_answer": None,
                 "next_agent": "rag_agent",
                 "plan": "Ruteo a documentación oficial de Banamex.",
                 "spoke_instruction": question
+            }
+        if existing_ev:
+            return {
+                "can_answer_directly": False,
+                "direct_answer": None,
+                "next_agent": "FINISH",
+                "plan": "Evidencia recopilada; proceder a síntesis final.",
+                "spoke_instruction": None
             }
         return {
             "can_answer_directly": True,
@@ -387,16 +419,91 @@ def synthesize_response(
     return extract_content_text(response)
 
 
+EVIDENCE_TO_SPOKE = {
+    "sql_evidence": "sql_agent",
+    "rag_evidence": "rag_agent",
+    "doc_evidence": "doc_agent",
+    "chart_evidence": "chart_tool",
+}
+
+
+def _get_completed_spokes(evidences: dict) -> set[str]:
+    """Retorna el conjunto de spokes que ya entregaron evidencia sin error en el turno actual."""
+    completed: set[str] = set()
+    for ev_key, spoke_name in EVIDENCE_TO_SPOKE.items():
+        ev_val = evidences.get(ev_key)
+        if isinstance(ev_val, dict) and not ev_val.get("error"):
+            completed.add(spoke_name)
+    return completed
+
+
+def _has_rbac_denial(evidences: dict) -> bool:
+    """Detecta si alguna evidencia reportó bloqueo por Secreto Bancario / RBAC."""
+    for ev_val in evidences.values():
+        if isinstance(ev_val, dict):
+            err = str(ev_val.get("error") or "").upper()
+            summary = str(ev_val.get("summary") or "").upper()
+            if "ACCESS_DENIED" in err or "ACCESS_DENIED" in summary or "ACCESO DENEGADO" in summary:
+                return True
+    return False
+
+
+def _hydrate_chart_instruction(raw_instruction: Optional[str], evidences: dict, question: str) -> str:
+    """Asegura que la instrucción para chart_tool contenga un JSON válido usando structured_data de SQL si existe."""
+    if raw_instruction:
+        try:
+            parsed = json.loads(raw_instruction)
+            if isinstance(parsed, dict) and parsed.get("labels") and parsed.get("series"):
+                return raw_instruction
+        except Exception:
+            pass
+
+    sql_ev = evidences.get("sql_evidence", {})
+    if isinstance(sql_ev, dict):
+        structured_data = sql_ev.get("structured_data")
+        if isinstance(structured_data, dict):
+            cols = structured_data.get("columns", [])
+            rows = structured_data.get("rows", [])
+            if cols and rows:
+                chart_spec = build_chart_spec_from_sql(cols, rows, question=question)
+                if chart_spec:
+                    return json.dumps(chart_spec, ensure_ascii=False)
+
+    return raw_instruction or question
+
+
+SINGLE_SPOKE_PASSTHROUGH_META = {
+    "rag_evidence": (
+        "### Oficialía de Gobernanza de Datos y Normativa Banamex",
+        "Dictamen emitido por el Oficial de Normativa y Gobernanza Banamex. "
+        "Información respaldada por la documentación oficial indexada en Pinecone.",
+    ),
+    "sql_evidence": (
+        "### Oficialía de Gobernanza de Datos — Análisis Relacional Banamex",
+        "Información certificada por el Data Steward y extraída directamente de la base de datos oficial PostgreSQL de Banamex.",
+    ),
+    "doc_evidence": (
+        "### Oficialía de Gobernanza de Datos — Inspección Documental Banamex",
+        "Inventario documental certificado por el Analista Multimodal de Grupo Financiero Banamex.",
+    ),
+}
+
+
 def coordinator_node(state: dict) -> dict:
     """
-    Nodo del Coordinador (Hub) con soporte Multi-Hop:
+    Nodo del Coordinador (Hub) con Supervisor Dinámico Multi-Hop + Guardrails + Aislamiento de Contexto:
     - Al inicio de un turno: analiza la pregunta y decide si responder directo o delegar al 1er Spoke.
-    - Al regresar de un Spoke:
-        * Si proviene de 'sql_agent' con datos válidos, el usuario solicitó una gráfica y todavía no
-          se ha ejecutado 'chart_tool' (y step_count < MAX_MULTI_HOP_STEPS), encadena el 2do salto
-          hacia 'chart_tool' pasando la especificación JSON sin borrar `sql_evidence`.
-        * En el resto de casos (incluyendo retorno de 'chart_tool', 'rag_agent', 'ACCESS_DENIED' o
-          límite de saltos alcanzado), sintetiza `final_answer` y cierra en `FINISH` preservando `chart_path`.
+    - Al regresar de CUALQUIER Spoke:
+        * Guardrail 1 (RBAC): Si hubo bloqueo por Secreto Bancario, cierra de inmediato sin más saltos.
+        * Guardrail 2 (Tope de saltos): Si step_count < MAX_MULTI_HOP_STEPS, consulta a
+          `route_or_respond` con toda la evidencia acumulada para decidir si falta otro spoke
+          (ej. sql_agent <-> rag_agent, doc_agent -> rag_agent, sql_agent -> chart_tool) o FINISH.
+        * Guardrail 3 (Anti-repetición): Bloquea volver a invocar un spoke que ya tuvo éxito.
+        * Guardrail 4 (Cierre con Aislamiento de Contexto):
+            - Single-Spoke (`len(evidences) == 1`): Pass-Through directo de la síntesis del spoke
+              (rag_agent, sql_agent o doc_agent) sin gastar llamada extra de síntesis en el Hub.
+            - Multi-Hop (`len(evidences) >= 2`): Ejecuta `synthesize_response` combinando únicamente
+              las síntesis compactas de los spokes involucrados.
     """
     messages = state.get("messages", [])
     question = state.get("question", "")
@@ -410,39 +517,14 @@ def coordinator_node(state: dict) -> dict:
     is_spoke_return = last_spoke in ["sql_agent", "rag_agent", "chart_tool", "doc_agent"]
 
     # --------------------------------------------------------------------------
-    # RETORNO DE UN SPOKE (Evaluación Multi-Hop o Síntesis Final)
+    # RETORNO DE UN SPOKE (Supervisor Dinámico con Guardrails)
     # --------------------------------------------------------------------------
     if is_spoke_return and evidences:
-        sql_ev = evidences.get("sql_evidence", {})
-        sql_succeeded = isinstance(sql_ev, dict) and not sql_ev.get("error")
+        completed_spokes = _get_completed_spokes(evidences)
 
-        # Encadenamiento Multi-Hop 1: SQL -> Orquestador -> Chart Tool (Optimizado a CERO TOKENS)
-        if (
-            last_spoke == "sql_agent"
-            and sql_succeeded
-            and "chart_evidence" not in evidences
-            and step_count < MAX_MULTI_HOP_STEPS
-            and _question_requests_chart(question)
-        ):
-            # Optimización CERO-TOKENS: extracción determinista directa de SQL estructurado a Chart Spec
-            structured_data = sql_ev.get("structured_data")
-            chart_spec = None
-            if structured_data and isinstance(structured_data, dict):
-                cols = structured_data.get("columns", [])
-                rows = structured_data.get("rows", [])
-                if cols and rows:
-                    chart_spec = build_chart_spec_from_sql(cols, rows, question=question)
-
-            if chart_spec:
-                return {
-                    "plan": "Encadenamiento determinista SQL -> Chart Tool con datos estructurados (Cero Tokens de LLM).",
-                    "next_agent": "chart_tool",
-                    "spoke_instruction": json.dumps(chart_spec, ensure_ascii=False),
-                    "step_count": step_count + 1,
-                    "final_answer": None,
-                }
-
-            # Fallback a enrutamiento por LLM si el parser determinista no aplica
+        # Guardrail 1 (RBAC), Guardrail 2 (Tope máximo de saltos) y Terminal Chart:
+        # chart_tool es siempre un paso terminal -> nunca volver a invocar route_or_respond al regresar de él.
+        if last_spoke != "chart_tool" and not _has_rbac_denial(evidences) and step_count < MAX_MULTI_HOP_STEPS:
             followup = route_or_respond(
                 question,
                 messages,
@@ -450,68 +532,92 @@ def coordinator_node(state: dict) -> dict:
                 user_role=user_role,
                 cliente_id=cliente_id,
             )
-            if followup["next_agent"] == "chart_tool":
+            next_spoke = followup.get("next_agent", "FINISH")
+
+            # Guardrail 3 (Anti-repetición): solo encadenar si es un spoke válido que aún no completó
+            if (
+                not followup.get("can_answer_directly")
+                and next_spoke in ["sql_agent", "rag_agent", "chart_tool", "doc_agent"]
+                and next_spoke not in completed_spokes
+            ):
+                instruction = followup.get("spoke_instruction") or question
+                if next_spoke == "chart_tool":
+                    instruction = _hydrate_chart_instruction(instruction, evidences, question)
+
                 return {
-                    "plan": followup["plan"],
-                    "next_agent": "chart_tool",
-                    "spoke_instruction": followup["spoke_instruction"],
+                    "plan": followup.get("plan", f"Encadenamiento dinámico multi-hop hacia {next_spoke}."),
+                    "next_agent": next_spoke,
+                    "spoke_instruction": instruction,
                     "step_count": step_count + 1,
                     "final_answer": None,
                 }
 
-        # Encadenamiento Multi-Hop 2: Doc Agent -> Orquestador -> RAG Agent
-        # Tras clasificar los archivos del cliente, si se evalúa un trámite (ej. crédito, cuenta),
-        # se consulta inmediatamente a RAG Agent para obtener los requisitos normativos oficiales.
-        if (
-            last_spoke == "doc_agent"
-            and "doc_evidence" in evidences
-            and "rag_evidence" not in evidences
-            and step_count < MAX_MULTI_HOP_STEPS
-        ):
-            followup = route_or_respond(
-                question,
-                messages,
-                evidences=evidences,
-                user_role=user_role,
-                cliente_id=cliente_id,
-            )
-            if followup["next_agent"] == "rag_agent":
-                return {
-                    "plan": followup["plan"],
-                    "next_agent": "rag_agent",
-                    "spoke_instruction": followup["spoke_instruction"],
-                    "step_count": step_count + 1,
-                    "final_answer": None,
-                }
-
-        # Pass-Through Inteligente para RAG Spoke Puro (sin cruce con SQL, Chart o Doc Agent):
-        # El rag_agent ya sintetizó la evidencia con Gemini 3.6 Flash y máximo rigor contractual.
-        # Evitamos una segunda llamada redundante al LLM que consumiría tokens y podría alterar montos/cláusulas.
-        if (
-            last_spoke == "rag_agent"
-            and "sql_evidence" not in evidences
-            and "chart_evidence" not in evidences
-            and "doc_evidence" not in evidences
-        ):
-            rag_ev = evidences.get("rag_evidence", {})
-            if isinstance(rag_ev, dict) and not rag_ev.get("error"):
-                rag_summary = rag_ev.get("summary", "")
+        # Guardrail 4A (Cierre Single-Spoke): Pass-Through certificado cuando SOLO se ejecutó un spoke
+        # (aislamiento de contexto: el Hub no re-sintetiza una sola evidencia ya sintetizada por su spoke).
+        if len(evidences) == 1:
+            only_key = next(iter(evidences.keys()))
+            only_ev = evidences.get(only_key)
+            if (
+                only_key in SINGLE_SPOKE_PASSTHROUGH_META
+                and isinstance(only_ev, dict)
+                and (not only_ev.get("error") or only_ev.get("error") == "ACCESS_DENIED")
+            ):
+                header_title, footer_note = SINGLE_SPOKE_PASSTHROUGH_META[only_key]
+                spoke_summary = only_ev.get("summary", "").strip()
                 final_answer = (
-                    f"### Oficialía de Gobernanza de Datos y Normativa Banamex\n\n"
-                    f"{rag_summary}\n\n"
+                    f"{header_title}\n\n"
+                    f"{spoke_summary}\n\n"
                     f"---\n"
-                    f"*Dictamen emitido por el Oficial de Normativa y Gobernanza Banamex. "
-                    f"Información respaldada por la documentación oficial indexada en Pinecone.*"
+                    f"*{footer_note}*"
                 )
                 return {
                     "final_answer": final_answer,
                     "chart_path": None,
                     "next_agent": "FINISH",
-                    "plan": "Pass-through certificado de síntesis normativa de rag_agent.",
+                    "plan": f"Pass-through single-spoke certificado ({only_key}, sin re-síntesis en el Hub).",
                     "messages": [AIMessage(content=final_answer, name="coordinator")],
                 }
 
-        # Síntesis final (con toda la evidencia acumulada: SQL, RAG y/o Chart)
+        # Guardrail 4B (Cierre SQL + Chart): Pass-Through compuesto sin re-síntesis en el Hub.
+        # Reutiliza la síntesis certificada de sql_agent y anexa únicamente el bloque de la gráfica generada.
+        if set(evidences.keys()) == {"sql_evidence", "chart_evidence"}:
+            sql_ev = evidences.get("sql_evidence")
+            chart_ev = evidences.get("chart_evidence")
+            if (
+                isinstance(sql_ev, dict)
+                and not sql_ev.get("error")
+                and isinstance(chart_ev, dict)
+                and not chart_ev.get("error")
+            ):
+                header_title, footer_note = SINGLE_SPOKE_PASSTHROUGH_META["sql_evidence"]
+                sql_summary = sql_ev.get("summary", "").strip()
+                chart_path = chart_ev.get("chart_path") or state.get("chart_path")
+                chart_title = chart_ev.get("title") or "Gráfica Financiera Banamex"
+                chart_type = chart_ev.get("chart_type") or "bar"
+
+                chart_block = (
+                    f"### Visualización Gráfica Generada\n"
+                    f"* **Título:** {chart_title}\n"
+                    f"* **Tipo de gráfico:** `{chart_type}`\n"
+                    f"* **Archivo PNG:** `{chart_path}`"
+                )
+                final_answer = (
+                    f"{header_title}\n\n"
+                    f"{sql_summary}\n\n"
+                    f"---\n\n"
+                    f"{chart_block}\n\n"
+                    f"---\n"
+                    f"*{footer_note}*"
+                )
+                return {
+                    "final_answer": final_answer,
+                    "chart_path": chart_path,
+                    "next_agent": "FINISH",
+                    "plan": "Pass-through compuesto certificado (sql_evidence + chart_evidence, 0 llamadas extra al Hub).",
+                    "messages": [AIMessage(content=final_answer, name="coordinator")],
+                }
+
+        # Síntesis final multi-hop: mezcla las síntesis compactas de 2+ spokes (SQL+RAG, SQL+Chart, Doc+RAG)
         final_answer = synthesize_response(
             question,
             evidences,
@@ -523,7 +629,7 @@ def coordinator_node(state: dict) -> dict:
             "final_answer": final_answer,
             "chart_path": state.get("chart_path"),
             "next_agent": "FINISH",
-            "plan": "Síntesis oficial finalizada por el Data Steward.",
+            "plan": "Síntesis oficial multi-evidencia finalizada por el Data Steward.",
             "messages": [AIMessage(content=final_answer, name="coordinator")],
         }
 

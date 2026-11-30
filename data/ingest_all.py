@@ -3,12 +3,13 @@ data/ingest_all.py
 
 Script de Ingesta Oficial y Vectorización del Corpus Bancario Curado de Banamex.
 Pipeline estandarizado para indexación en Pinecone (banamex-governance):
-- 42 Documentos Curados de Negocio: Folletos comerciales de tarjetas, Anexos oficiales de comisiones,
-  Créditos clave (Personal, Nómina, Hipotecario), Fichas y Comisiones de Cuentas/Débito/Ahorro,
-  Términos web oficiales y el Glosario Oficial de Métricas de Riesgo y Cosechas (Markdown).
-- EXCLUSIÓN AUTOMÁTICA: Excluye marcos normativos macro (leyes y circulares de 100+ págs),
-  contratos maestros legales redundantes, formatos capturables en blanco y archivos CSV/ZIP.
-- Embeddings: Ollama 'bge-large' (1024 dimensiones) con paralelismo concurrente (ThreadPoolExecutor).
+- Lee EXCLUSIVAMENTE los documentos depurados en `data/reto_banamex_completo/`.
+- En `Folletos_Productos/` solo procesa archivos `.md` (ignora `.pdf`).
+- Une las páginas de cada PDF antes de partir en chunks (chunk_size=1000, overlap=150)
+  para que el solapamiento y la expansión de vecinos (±1) crucen páginas sin romperse.
+- Asigna metadatos ortogonales (`categoria`, `producto`, `tipo_documento`) e IDs
+  secuenciales deterministas (`{doc_id}__c{chunk_index}`) para fetch directo de vecinos.
+- Embeddings: Ollama 'bge-large' (1024 dimensiones) con paralelismo concurrente.
 - Base Vectorial: Pinecone Serverless (AWS us-east-1, métrica cosine, dimensión 1024).
 """
 
@@ -16,9 +17,9 @@ import sys
 if sys.stdout:
     sys.stdout.reconfigure(encoding="utf-8")
 import os
+import re
 import time
 import argparse
-import hashlib
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
@@ -38,29 +39,70 @@ EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "bge-large")
 
 DATA_DIR = Path(__file__).parent
 CORPUS_DIR = DATA_DIR / "reto_banamex_completo"
-TERMINOS_TXT = DATA_DIR / "terminos_banamex.txt"
-GLOSARIO_MD = DATA_DIR / "glosario_metricas_riesgo_tarjetas.md"
-GLOSARIO_MD_ALT = CORPUS_DIR / "glosario_metricas_riesgo_tarjetas.md"
 
-# Reglas estrictas de exclusión de ruido semántico
-EXCLUDE_DIRS = {
-    "00_Contratos_Maestros",
-    "00_INDICE",
-    "03_Terminos_Beneficios",
-    "05_Marco_Normativo",
-    "01_Contratos",      # Contratos legales extensos dentro de Cuentas_Nomina_Ahorro
-    "Cap_Sem_Banamex",   # Archivos CSV de ingeniería (se consumen en SQL, no en RAG)
+EXCLUDE_EXTS = {".csv", ".zip", ".py", ".sql", ".json", ".png", ".jpg", ".jpeg", ".webp", ".txt"}
+
+# Mapeo explícito de archivos especiales fuera del patrón folleto_/anexo_ de tarjetas
+EXPLICIT_METADATA_MAP: dict[str, dict[str, str]] = {
+    # Cuentas, Nómina y Ahorro
+    "anexo_comisiones_switch.pdf": {
+        "categoria": "cuentas_nomina_ahorro",
+        "producto": "cuenta_switch",
+        "tipo_documento": "anexo_comisiones",
+    },
+    "comisiones_priority_micuenta_y_otras_cuentas.pdf": {
+        "categoria": "cuentas_nomina_ahorro",
+        "producto": "cuentas_debito",
+        "tipo_documento": "anexo_comisiones",
+    },
+    "folleto_cuenta_base_producto_basico_nomina.pdf": {
+        "categoria": "cuentas_nomina_ahorro",
+        "producto": "cuenta_base_nomina",
+        "tipo_documento": "folleto",
+    },
+    "ficha_ahorro_facil_y_pagare.pdf": {
+        "categoria": "cuentas_nomina_ahorro",
+        "producto": "ahorro_pagare",
+        "tipo_documento": "ficha_web",
+    },
+    "ficha_comparativa_cuentas_debito.pdf": {
+        "categoria": "cuentas_nomina_ahorro",
+        "producto": "cuentas_debito",
+        "tipo_documento": "ficha_web",
+    },
+    "ficha_nomina_y_portabilidad.pdf": {
+        "categoria": "cuentas_nomina_ahorro",
+        "producto": "nomina_portabilidad",
+        "tipo_documento": "ficha_web",
+    },
+    # Otros Créditos Banamex
+    "credito_hipotecario_ley_transparencia.pdf": {
+        "categoria": "creditos",
+        "producto": "credito_hipotecario",
+        "tipo_documento": "ley_transparencia",
+    },
+    "credito_nomina_contrato.pdf": {
+        "categoria": "creditos",
+        "producto": "credito_nomina",
+        "tipo_documento": "contrato",
+    },
+    "credito_personal_contrato.pdf": {
+        "categoria": "creditos",
+        "producto": "credito_personal",
+        "tipo_documento": "contrato",
+    },
+    # Glosario de Riesgo
+    "glosario_metricas_riesgo_tarjetas.md": {
+        "categoria": "riesgo",
+        "producto": "glosario_riesgo",
+        "tipo_documento": "glosario",
+    },
 }
 
-EXCLUDE_FILES = {
-    "credito_hipotecario_formato_solicitud.pdf",  # Formato en blanco capturable
-    "credito_hipotecario_medios_pago.pdf",        # Lista prescindible de ventanillas
-    "credito_nomina_medios_pago.pdf",             # Redundante con canales bancarios
-    "README.md",
-    "SHA256SUMS.txt",
-}
 
-EXCLUDE_EXTS = {".csv", ".zip", ".py", ".sql", ".json", ".png", ".jpg", ".jpeg", ".webp"}
+def make_doc_id(filename: str) -> str:
+    """Genera un identificador ASCII limpio y estable para un archivo."""
+    return re.sub(r"[^a-z0-9_]+", "_", filename.lower()).strip("_")
 
 
 def ensure_clean_pinecone_index(pc: Pinecone, index_name: str, dimension: int = 1024, recreate: bool = False):
@@ -99,172 +141,146 @@ def ensure_clean_pinecone_index(pc: Pinecone, index_name: str, dimension: int = 
             print(f"⚠️ Aviso al purgar vectores: {e}", flush=True)
 
 
-def generate_stable_id(doc: Document) -> str:
-    """Genera un hash determinista SHA-256 para identificar unívocamente cada chunk."""
-    identity = f"{doc.metadata.get('source')}|p{doc.metadata.get('page', 1)}|{doc.page_content[:140]}"
-    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
-
-
-def infer_doc_metadata(file_path: Path, page_idx: int, total_pages: int) -> dict:
-    """Infiere metadatos estructurados para auditoría y filtrado RAG."""
+def infer_doc_metadata(file_path: Path, total_pages: int) -> dict:
+    """Asigna metadatos ortogonales limpios (`categoria`, `producto`, `tipo_documento`) por documento."""
     fname = file_path.name.lower()
-    parent = file_path.parent.name.lower()
 
-    if fname.startswith("folleto_"):
-        doc_type = "folleto_comercial"
-        priority = 2
-    elif fname.startswith("anexo_") or fname.startswith("comisiones_"):
-        doc_type = "anexo_comisiones"
-        priority = 3
-    elif fname.startswith("ficha_"):
-        doc_type = "ficha_contexto_web"
-        priority = 2
-    elif "credito" in fname:
-        doc_type = "credito_banamex"
-        priority = 4
-    elif "ahorro" in fname or "gat" in fname or "tasas" in fname:
-        doc_type = "ahorro_inversiones"
-        priority = 3
-    elif fname.endswith(".md"):
-        doc_type = "glosario_metricas_riesgo"
-        priority = 1
+    if fname in EXPLICIT_METADATA_MAP:
+        mapped = EXPLICIT_METADATA_MAP[fname]
+        categoria = mapped["categoria"]
+        producto = mapped["producto"]
+        tipo_documento = mapped["tipo_documento"]
+    elif fname.startswith("anexo_") and fname.endswith(".pdf"):
+        categoria = "tarjeta_credito"
+        producto = fname.removeprefix("anexo_").removesuffix(".pdf")
+        tipo_documento = "anexo_comisiones"
+    elif fname.startswith("folleto_") and fname.endswith(".md"):
+        categoria = "tarjeta_credito"
+        producto = fname.removeprefix("folleto_").removesuffix(".md")
+        tipo_documento = "folleto"
     else:
-        doc_type = "documento_bancario"
-        priority = 3
-
-    # Extraer nombre amigable de producto o familia
-    product = fname.replace("folleto_", "").replace("anexo_", "").replace("credito_", "").replace(".pdf", "").replace(".md", "").replace(".txt", "")
+        categoria = "general"
+        producto = file_path.stem.lower()
+        tipo_documento = "documento_bancario"
 
     return {
         "source": file_path.name,
-        "tipo_documento": doc_type,
-        "producto_o_familia": product,
-        "prioridad_rag": priority,
+        "doc_id": make_doc_id(file_path.name),
+        "categoria": categoria,
+        "producto": producto,
+        "tipo_documento": tipo_documento,
         "institucion": "Grupo Financiero Banamex",
-        "page": page_idx,
         "total_pages": total_pages,
     }
 
 
 def load_curated_corpus() -> list[Document]:
     """
-    Escanea de forma autónoma el corpus curado de Banamex:
-    Aplica las reglas de exclusión y retorna la lista de Documents de LangChain.
+    Escanea EXCLUSIVAMENTE `data/reto_banamex_completo/`:
+    - En `Folletos_Productos/` solo carga `.md` (ignora `.pdf`).
+    - Une las páginas de cada PDF con marcadores `[Página X]` para permitir chunking continuo.
     """
+    if not CORPUS_DIR.exists():
+        raise FileNotFoundError(f"No se encontró la carpeta del corpus: {CORPUS_DIR}")
+
     raw_docs: list[Document] = []
-    processed_files = []
-    skipped_files = []
+    processed_files: list[tuple[str, str, str, str, int]] = []
+    skipped_files: list[str] = []
 
-    # 1. Glosario de Métricas de Riesgo y Cosechas (Markdown)
-    glossary_path = GLOSARIO_MD if GLOSARIO_MD.exists() else GLOSARIO_MD_ALT
-    if glossary_path.exists():
-        text = glossary_path.read_text(encoding="utf-8").strip()
-        if text:
-            raw_docs.append(Document(
-                page_content=text,
-                metadata={
-                    "source": glossary_path.name,
-                    "tipo_documento": "glosario_metricas_riesgo",
-                    "producto_o_familia": "tarjetas_credito_riesgo_cosechas",
-                    "prioridad_rag": 1,
-                    "institucion": "Grupo Financiero Banamex",
-                    "page": 1,
-                    "total_pages": 1,
-                }
-            ))
-            processed_files.append((glossary_path.name, 1))
+    for root, _dirs, files in os.walk(CORPUS_DIR):
+        root_path = Path(root)
+        in_folletos_dir = "Folletos_Productos" in root_path.parts
 
-    # 2. Términos del Portal Web
-    if TERMINOS_TXT.exists():
-        text = TERMINOS_TXT.read_text(encoding="utf-8").strip()
-        if text:
-            raw_docs.append(Document(
-                page_content=text,
-                metadata={
-                    "source": TERMINOS_TXT.name,
-                    "tipo_documento": "terminos_portal_web",
-                    "producto_o_familia": "portal_banamex_general",
-                    "prioridad_rag": 4,
-                    "institucion": "Grupo Financiero Banamex",
-                    "page": 1,
-                    "total_pages": 1,
-                }
-            ))
-            processed_files.append((TERMINOS_TXT.name, 1))
+        for f in sorted(files):
+            f_path = root_path / f
+            ext = f_path.suffix.lower()
 
-    # 3. Folletos Comerciales Oficiales Digitalizados (Markdown con 100% de texto y beneficios)
-    folletos_md_dir = DATA_DIR / "folletos_md"
-    loaded_folletos = set()
-    if folletos_md_dir.exists():
-        for f_path in sorted(folletos_md_dir.glob("*.md")):
-            txt = f_path.read_text(encoding="utf-8").strip()
-            if txt:
-                meta = infer_doc_metadata(f_path, 1, 1)
-                raw_docs.append(Document(page_content=txt, metadata=meta))
-                processed_files.append((f_path.name, 1))
-                loaded_folletos.add(f_path.stem)
-
-    # 4. Documentos Oficiales en PDF dentro del corpus
-    if CORPUS_DIR.exists():
-        for root, dirs, files in os.walk(CORPUS_DIR):
-            parts = Path(root).parts
-            # Exclusión de carpetas no deseadas
-            if any(ex in parts for ex in EXCLUDE_DIRS):
+            if ext in EXCLUDE_EXTS:
+                skipped_files.append(f)
                 continue
 
-            for f in sorted(files):
-                f_path = Path(root) / f
-                ext = f_path.suffix.lower()
+            # En Folletos_Productos solo se leen los .md; los .pdf se ignoran
+            if in_folletos_dir and ext == ".pdf":
+                skipped_files.append(f)
+                continue
 
-                # Exclusión de archivos y extensiones
-                if f in EXCLUDE_FILES or ext in EXCLUDE_EXTS or f == glossary_path.name:
-                    skipped_files.append(f)
-                    continue
-
-                # Si es un folleto en Markdown dentro de la carpeta y ya se cargó, no duplicar
-                if ext == ".md":
-                    if f_path.stem in loaded_folletos:
+            if ext == ".md":
+                try:
+                    txt = f_path.read_text(encoding="utf-8").strip()
+                    if not txt:
                         continue
-                    try:
-                        txt = f_path.read_text(encoding="utf-8").strip()
+                    meta = infer_doc_metadata(f_path, total_pages=1)
+                    raw_docs.append(Document(page_content=txt, metadata=meta))
+                    processed_files.append((f, meta["categoria"], meta["producto"], meta["tipo_documento"], 1))
+                except Exception as e:
+                    print(f"⚠️ Error al procesar {f}: {e}", flush=True)
+                continue
+
+            if ext == ".pdf":
+                try:
+                    reader = PdfReader(f_path)
+                    n_pages = len(reader.pages)
+                    page_blocks = []
+
+                    for p_idx, page in enumerate(reader.pages, 1):
+                        txt = (page.extract_text() or "").strip()
                         if txt:
-                            meta = infer_doc_metadata(f_path, 1, 1)
-                            raw_docs.append(Document(page_content=txt, metadata=meta))
-                            processed_files.append((f, 1))
-                            loaded_folletos.add(f_path.stem)
-                    except Exception as e:
-                        print(f"⚠️ Error al procesar {f}: {e}", flush=True)
-                    continue
+                            page_blocks.append(f"[Página {p_idx}]\n{txt}")
 
-                if ext == ".pdf":
-                    # Si ya cargamos la versión Markdown de este folleto, evitamos procesar el PDF de imagen
-                    if f_path.stem in loaded_folletos:
+                    if not page_blocks:
+                        print(f"⚠️ PDF sin texto extraíble: {f}", flush=True)
                         continue
 
-                    try:
-                        reader = PdfReader(f_path)
-                        n_pages = len(reader.pages)
-                        pages_with_text = 0
+                    full_text = "\n\n".join(page_blocks)
+                    meta = infer_doc_metadata(f_path, total_pages=n_pages)
+                    raw_docs.append(Document(page_content=full_text, metadata=meta))
+                    processed_files.append((f, meta["categoria"], meta["producto"], meta["tipo_documento"], len(page_blocks)))
+                except Exception as e:
+                    print(f"⚠️ Error al procesar {f}: {e}", flush=True)
 
-                        for p_idx, page in enumerate(reader.pages, 1):
-                            txt = (page.extract_text() or "").strip()
-                            if not txt:
-                                continue
-                            pages_with_text += 1
-                            meta = infer_doc_metadata(f_path, p_idx, n_pages)
-                            raw_docs.append(Document(page_content=txt, metadata=meta))
-
-                        if pages_with_text > 0:
-                            processed_files.append((f, pages_with_text))
-                    except Exception as e:
-                        print(f"⚠️ Error al procesar {f}: {e}", flush=True)
-
-    print(f"\n📂 Archivos curados aceptados para ingesta: {len(processed_files)}")
-    for name, p_count in processed_files:
-        print(f"   ✔️ {name:<55} ({p_count} págs)")
-    print(f"🚫 Archivos ignorados / excluidos: {len(skipped_files)} (CSVs, normativas y contratos extensos)")
+    print(f"\n📂 Documentos aceptados para ingesta: {len(processed_files)}")
+    for name, cat, prod, tipo, p_count in processed_files:
+        print(f"   ✔️ {name:<52} | cat={cat:<21} | prod={prod:<20} | tipo={tipo:<17} ({p_count} págs)")
+    print(f"🚫 Archivos ignorados (PDFs de folletos / no soportados): {len(skipped_files)}")
 
     return raw_docs
+
+
+def split_with_sequential_metadata(raw_docs: list[Document], chunk_size: int = 1000, chunk_overlap: int = 150) -> list[Document]:
+    """
+    Parte cada documento individualmente en chunks de `chunk_size` caracteres con `chunk_overlap`,
+    asignando `chunk_index` secuencial (0..N-1), `total_chunks` y `page` estimada.
+    """
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        separators=["\n\n", "\n", " ", ""],
+    )
+
+    page_marker_re = re.compile(r"\[Página (\d+)\]")
+    all_chunks: list[Document] = []
+
+    for doc in raw_docs:
+        doc_chunks = splitter.split_documents([doc])
+        total_chunks = len(doc_chunks)
+        current_page = 1
+
+        for idx, chunk in enumerate(doc_chunks):
+            markers = page_marker_re.findall(chunk.page_content)
+            if markers:
+                current_page = int(markers[0])
+
+            meta = dict(chunk.metadata)
+            meta["chunk_index"] = idx
+            meta["total_chunks"] = total_chunks
+            meta["page"] = current_page
+            chunk.metadata = meta
+            all_chunks.append(chunk)
+
+            if markers:
+                current_page = int(markers[-1])
+
+    return all_chunks
 
 
 def main():
@@ -275,35 +291,30 @@ def main():
     if not PINECONE_API_KEY:
         raise ValueError("❌ PINECONE_API_KEY no encontrada en .env")
 
-    print("\n" + "=" * 80, flush=True)
-    print(" INGESTA DE CORPUS BANCARIO CURADO BANAMEX EN PINECONE (ALTA PRECISIÓN)")
-    print("=" * 80, flush=True)
+    print("\n" + "=" * 88, flush=True)
+    print(" INGESTA DE CORPUS BANCARIO CURADO BANAMEX EN PINECONE (METADATOS + VECINOS ±1)")
+    print("=" * 88, flush=True)
 
     pc = Pinecone(api_key=PINECONE_API_KEY)
     ensure_clean_pinecone_index(pc, INDEX_NAME, dimension=1024, recreate=args.recreate)
     index = pc.Index(INDEX_NAME)
 
-    # 1. Cargar documentos
-    print("\n[1/4] Extrayendo páginas de PDFs de productos, comisiones, glosario y términos...", flush=True)
+    # 1. Cargar documentos depurados
+    print("\n[1/4] Cargando documentos de data/reto_banamex_completo/...", flush=True)
     all_raw_docs = load_curated_corpus()
-    print(f"\n  * Total de páginas con texto útil procesadas: {len(all_raw_docs)}", flush=True)
+    print(f"\n  * Total de documentos completos cargados: {len(all_raw_docs)}", flush=True)
 
     if not all_raw_docs:
         print("❌ No se encontraron documentos válidos para indexar.", flush=True)
         return
 
-    # 2. Particionar en Chunks semánticos
-    print("\n[2/4] Generando chunks semánticos (chunk_size=1000, overlap=150)...", flush=True)
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1000,
-        chunk_overlap=150,
-        separators=["\n\n", "\n", " ", ""]
-    )
-    chunks = splitter.split_documents(all_raw_docs)
+    # 2. Particionar en Chunks secuenciales por documento
+    print("\n[2/4] Generando chunks secuenciales (chunk_size=1000, overlap=150)...", flush=True)
+    chunks = split_with_sequential_metadata(all_raw_docs, chunk_size=1000, chunk_overlap=150)
     total_chunks = len(chunks)
     print(f"  * Total de chunks semánticos listos para indexar: {total_chunks}", flush=True)
 
-    # 3. Inicializar embeddings acelerados
+    # 3. Inicializar embeddings
     print(f"\n[3/4] Conectando a Ollama ('{EMBEDDING_MODEL}') con concurrencia...", flush=True)
     embeddings = OllamaEmbeddings(model=EMBEDDING_MODEL)
 
@@ -317,9 +328,8 @@ def main():
         batch_chunks = chunks[i:end]
 
         texts = [c.page_content for c in batch_chunks]
-        ids = [generate_stable_id(c) for c in batch_chunks]
+        ids = [f"{c.metadata['doc_id']}__c{c.metadata['chunk_index']}" for c in batch_chunks]
 
-        # Paralelismo de 4 hilos para acelerar embeddings locales
         with ThreadPoolExecutor(max_workers=4) as executor:
             vectors = list(executor.map(embeddings.embed_query, texts))
 
@@ -330,7 +340,7 @@ def main():
             pinecone_records.append({
                 "id": vec_id,
                 "values": vec,
-                "metadata": meta
+                "metadata": meta,
             })
 
         index.upsert(vectors=pinecone_records)
@@ -341,7 +351,7 @@ def main():
         eta = (total_chunks - end) / speed if speed > 0 else 0
         print(f"  -> [{pct:5.1f}%] {end}/{total_chunks} chunks ({speed:.1f} ch/s, transcurrido: {elapsed:.0f}s, ETA: {eta:.0f}s)...", flush=True)
 
-    print(f"\n🎉 ¡Éxito total! Se indexaron {total_chunks} chunks en Pinecone ('{INDEX_NAME}').", flush=True)
+    print(f"\n🎉 ¡Éxito total! Se indexaron {total_chunks} chunks de {len(all_raw_docs)} documentos en Pinecone ('{INDEX_NAME}').", flush=True)
     print(f"⏱️ Tiempo total: {time.time()-t0:.1f} segundos.\n", flush=True)
 
 

@@ -97,6 +97,117 @@ def validate_cliente_id(raw_input: str) -> Tuple[bool, Optional[int], Optional[D
         db._engine.dispose()
 
 
+NO_COMMA_COL_TOKENS = ("num_cte", "num_cta", "fec", "fecha", "mes", "anio", "year", "cve_", "codigo", "id")
+
+
+def _format_sql_value(col_name: str, val: Any) -> str:
+    """Formatea un valor SQL con separadores de miles para evitar errores de orden de magnitud en el LLM."""
+    if val is None:
+        return "NULL"
+    col_l = (col_name or "").lower()
+    is_identifier_or_date = any(tok in col_l for tok in NO_COMMA_COL_TOKENS)
+    if isinstance(val, bool):
+        return str(val)
+    if isinstance(val, int):
+        return str(val) if is_identifier_or_date else f"{val:,}"
+    if isinstance(val, float):
+        if is_identifier_or_date and val.is_integer():
+            return str(int(val))
+        return f"{val:,.2f}"
+    return str(val)
+
+
+def _format_sql_rows_markdown(columns: list[str], rows: list[list[Any]], max_rows: int = 15) -> str:
+    """Construye una tabla Markdown legible con encabezados y cifras formateadas (separadores de miles)."""
+    if not rows:
+        return "(0 registros)"
+    header = "| " + " | ".join(str(c) for c in columns) + " |"
+    sep = "| " + " | ".join("---" for _ in columns) + " |"
+    body = []
+    for row in rows[:max_rows]:
+        formatted_cells = [
+            _format_sql_value(columns[i] if i < len(columns) else "", val)
+            for i, val in enumerate(row)
+        ]
+        body.append("| " + " | ".join(formatted_cells) + " |")
+    table = "\n".join([header, sep, *body])
+    if len(rows) > max_rows:
+        table += f"\n... y {len(rows) - max_rows} registros más"
+    return table
+
+
+def clean_degenerative_repetitions(text_raw: str) -> str:
+    """Detecta y poda bucles de repetición degenerativa generados accidentalmente por el LLM."""
+    lines = text_raw.split("\n")
+    cleaned_lines = []
+    repeat_tracker = []
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped and len(stripped) > 5 and stripped in repeat_tracker[-3:]:
+            continue
+        cleaned_lines.append(line)
+        if stripped:
+            repeat_tracker.append(stripped)
+
+    return "\n".join(cleaned_lines)
+
+
+def _extract_llm_text(response) -> str:
+    """Extrae texto plano de una respuesta de LangChain y limpia repeticiones degenerativas."""
+    content = getattr(response, "content", response)
+    if isinstance(content, list):
+        text_raw = "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in content)
+    else:
+        text_raw = str(content)
+    return clean_degenerative_repetitions(text_raw).strip()
+
+
+SQL_SYNTHESIS_PROMPT = """Eres el Analista de Datos SQL Certificado de Grupo Financiero Banamex (SQL Agent Spoke).
+Tu misión es redactar una síntesis ejecutiva, precisa y autocontenida a partir de la consulta SQL ejecutada y los resultados exactos devueltos por PostgreSQL.
+
+REGLAS ESTRICTAS DE GOBERNANZA Y PRECISIÓN NUMÉRICA:
+1. FIDELIDAD ABSOLUTA A LOS DATOS:
+   - Usa EXCLUSIVAMENTE las cifras exactas presentes en la tabla de resultados de PostgreSQL. Jamás inventes ni estimes números.
+   - Cita explícitamente las tablas consultadas (ej. `dim.dim_cliente`, `cfg.fact_sdos_captacoloca_m`, `cfg.fact_txn_captacoloca_d`) y los filtros aplicados (ej. fecha de corte, producto, `num_cte`).
+2. REGLA INQUEBRANTABLE DE ESCALA MONETARIA (ANTI-ERROR DE MAGNITUD):
+   - Reporta SIEMPRE todos los montos monetarios en **pesos completos exactos** con separador de miles y dos decimales (ej. `$375,092.20 MXN`, `$246.79 MXN`, `$1,250,400.50 MXN`).
+   - **PROHIBIDO** abreviar, reescalar o convertir cifras a `MDP`, `MM`, `millones de pesos`, `miles` o `K` (jamás conviertas `375,092.20` a `$375.09 MDP`).
+   - Copia cada número y su orden de magnitud **literalmente** tal como aparece en la tabla formateada.
+3. ESTRUCTURA CONCISA Y LIMPIA (MÁXIMO 3 SECCIONES):
+   - **Fuente y certificación del dato**: Tabla(s) consultada(s) y filtros clave aplicados.
+   - **Resultados detallados**: Presenta los valores exactos en tabla Markdown limpia o viñetas claras.
+   - **Conclusión ejecutiva**: 1 párrafo breve resumiendo el hallazgo principal.
+4. Sin relleno ni repeticiones innecesarias. No incluyas políticas ni comisiones externas que no vengan de SQL.
+"""
+
+
+def _synthesize_sql_evidence(
+    llm,
+    instruction: str,
+    clean_sql: str,
+    formatted_table: str,
+    row_count: int,
+    role: str,
+    cliente_id: Optional[int],
+) -> str:
+    """Genera una síntesis aislada y autocontenida del resultado SQL sin cargar el historial del Hub."""
+    scope_desc = f"Rol: {role}" + (f", num_cte = {cliente_id}" if role == "cliente" else "")
+    prompt = (
+        f"INSTRUCCIÓN ANALÍTICA:\n{instruction}\n\n"
+        f"CONTEXTO DE ACCESO: {scope_desc}\n\n"
+        f"CONSULTA SQL EJECUTADA:\n```sql\n{clean_sql}\n```\n\n"
+        f"RESULTADO EXACTO DE POSTGRESQL ({row_count} registros; todos los montos están en pesos MXN completos, NO en millones ni miles):\n"
+        f"{formatted_table}\n\n"
+        f"Redacta la síntesis ejecutiva exacta conforme a las reglas de precisión y escala monetaria."
+    )
+    resp = llm.invoke([
+        SystemMessage(content=SQL_SYNTHESIS_PROMPT),
+        HumanMessage(content=prompt),
+    ])
+    return _extract_llm_text(resp)
+
+
 def extract_clean_sql(text_raw: str) -> str:
     """Extrae la sentencia SQL limpia eliminando etiquetas markdown y explicaciones."""
     cleaned = text_raw.replace("[SQL]", "").strip()
@@ -428,23 +539,26 @@ def run_sql_agent(
                             clean_row.append(str(val))
                 clean_rows.append(clean_row)
 
-        evidence_summary = (
-            f"Consulta SQL ejecutada (Rol: {role}"
-            + (f", num_cte={cliente_id}" if role == "cliente" else "")
-            + f"):\n```sql\n{clean_sql}\n```\n\n"
-            f"Resultado de la base de datos ({len(clean_rows)} registros):\n"
-            + str(clean_rows[:15])
-            + (f"\n... y {len(clean_rows) - 15} registros más" if len(clean_rows) > 15 else "")
+        formatted_table = _format_sql_rows_markdown(columns, clean_rows, max_rows=15)
+        synthesized_summary = _synthesize_sql_evidence(
+            llm=llm,
+            instruction=instruction,
+            clean_sql=clean_sql,
+            formatted_table=formatted_table,
+            row_count=len(clean_rows),
+            role=role,
+            cliente_id=cliente_id,
         )
 
         return {
             "sql_query": clean_sql,
             "raw_result": str(clean_rows),
+            "formatted_table": formatted_table,
             "structured_data": {
                 "columns": columns,
                 "rows": clean_rows,
             },
-            "summary": evidence_summary,
+            "summary": synthesized_summary,
             "error": None,
         }
 

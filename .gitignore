@@ -24,11 +24,14 @@ Thumbs.db
 
 # Large data files and unzipped corpus
 data/reto_banamex_completo/
+data/Cap_Sem_Banamex/
 data/*.sql
 *.sql
+data/capa_semantica/
+data/reto_banamex_completo_kg.zip
 
-# Generated charts
-outputs/charts/
+# Generated charts, evaluation datasets and result tables
+outputs/
 
 # Temporary user session inputs
 inputs/
