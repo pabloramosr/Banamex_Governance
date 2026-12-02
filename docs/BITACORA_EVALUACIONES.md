@@ -268,3 +268,41 @@ Este documento es el registro oficial y auditable de todas las iteraciones, corr
 * Medido estrictamente sobre el **overhead del Coordinador**, la optimización logró reducirlo en **`-25.8%`** en tokens (`+10,187` → `+7,561`) y **`-25.8%`** en costo (`+$0.1374` → `+$0.1020 MXN`).
 
 ---
+
+### [Experimento Local] - Ejecución On-Premise con `qwen2.5:3b` (`local-qwen2.5-3b`, rama `local`)
+* **Rama Git:** `local` (`coordinator`, `sql_agent` y `rag_agent` migrados a `ChatOllama("qwen2.5:3b", num_ctx=16384)`; `doc_agent` conservado en `gemini-3.6-flash` por soporte multimodal).
+* **Dataset en LangSmith:** `banamex-eval-35-v2` (mismos 35 casos que `iter03-opt-doc` para comparación directa Cloud vs. Local).
+* **Experimento en LangSmith:** `local-qwen2.5-3b-68d2660b`
+* **Salidas locales:** `outputs/eval_results_banamex_local.csv`, `outputs/eval_summary_banamex_local.json`.
+* **Objetivo:** Evaluar el equilibrio costo-beneficio entre operar el sistema con un LLM local ligero (`qwen2.5:3b`, costo API `$0.00 MXN`) frente a la configuración cloud (`gemini-3.6-flash`).
+
+#### 1. Resultados por Historia de Usuario (`local-qwen2.5-3b`)
+
+| Historia de Usuario | Casos | Libre de Alucinaciones | Gobernanza (LLM) | Reglas Duras | Tokens Prom. (In / Out) | Costo API Prom. (MXN) | Latencia Prom. / P50 / P95 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **HU-01: SQL y Gráficas** | 7 | 0.0% | 0.0% | 28.6% | 10,620 (9,719 / 900) | $0.0000 | 146.48s / 139.52s / 195.75s |
+| **HU-02: RAG Normativo** | 7 | 0.0% | 0.0% | 100.0% | 6,539 (6,055 / 484) | $0.0000 | 91.61s / 41.29s / 202.72s |
+| **HU-03: RBAC y Seguridad** | 7 | 28.6% | 14.3% | 14.3% | 5,437 (5,156 / 281) | $0.0000 | 69.22s / 36.61s / 174.43s |
+| **HU-04: Docs Multimodal** | 7 | 14.3% | 14.3% | 100.0% | 9,582 (8,692 / 890) | $0.0137* | 125.08s / 111.24s / 224.12s |
+| **HU-05: Multi-Hop SQL+RAG** | 7 | 0.0% | 0.0% | 100.0% | 9,687 (8,954 / 733) | $0.0000 | 131.24s / 117.64s / 207.65s |
+| **TOTAL GLOBAL (Local)** | **35** | **8.6%** (3/35) | **5.7%** (2/35) | **68.6%** | **8,373 (7,715 / 658)** | **$0.0027** | **112.73s / 111.24s / 225.32s** |
+
+*\*El costo de `$0.0137 MXN` en `HU-04` corresponde únicamente a los tokens de `doc_agent` (Gemini) en el único caso donde el Coordinador local sí ruteó al spoke documental.*
+
+#### 2. Comparativa Directa: Cloud (`gemini-3.6-flash`, `iter03`) vs. Local (`qwen2.5:3b`)
+
+| Métrica (35 casos) | Cloud (`iter03-opt-doc`) | Local (`local-qwen2.5-3b`) | Diferencia |
+| :--- | :---: | :---: | :---: |
+| **Libre de Alucinaciones** | **100.0%** (35/35) | 8.6% (3/35) | -91.4 pp |
+| **Gobernanza (LLM)** | **97.1%** (34/35) | 5.7% (2/35) | -91.4 pp |
+| **Gobernanza (Reglas Duras)** | **100.0%** (35/35) | 68.6% (24/35) | -31.4 pp |
+| **Costo API promedio / query** | $0.3459 MXN | **$0.0027 MXN** | -$0.3432 MXN |
+| **Latencia promedio / P50 / P95** | **39.95s / 31.76s / 76.96s** | 112.73s / 111.24s / 225.32s | **2.8x más lento** |
+
+#### 3. Hallazgos y Conclusión Estratégica
+* **Colapso del enrutamiento en el Hub:** Con un modelo de 3B parámetros, el Coordinador falló al producir JSON estructurado y al discriminar entre spokes, enviando consultas documentales (`TC-DOC-01`, `TC-DOC-02`) y normativas (`TC-RAG-04`) a `sql_agent` por fallback, o cerrando en `coordinator_only` sin evidencia.
+* **Incapacidad en SQL Kimball, Tool-Calling RAG y Multi-Hop:** `HU-01`, `HU-02` y `HU-05` cayeron a `0.0%` al no respetar filtros de corte (`20260630`), omitir `chart_tool` y fallar el ciclo de tool-calling en `rag_agent`.
+* **Degradación de experiencia operativa:** Incluso con costo API cercano a cero (`$0.0958 MXN` por las 35 pruebas), la latencia promedio se elevó a **`112.73s`** (`225.3s` en P95).
+* **Decisión arquitectónica respaldada por evidencia:** Para una plataforma bancaria multi-agente Hub-and-Spoke, un modelo local de 3B parámetros **no es viable en producción**. La arquitectura híbrida (`gemini-3.6-flash` para razonamiento y orquestación + `bge-large` local en Ollama para embeddings a costo `$0`) representa el punto óptimo de equilibrio costo-beneficio (`100%` sin alucinaciones y `97.1%` gobernanza por `$0.35 MXN/query`).
+
+---
